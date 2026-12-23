@@ -492,13 +492,6 @@ class Bot:
             except Exception as exc:
                 print(f"⚠️ فشل إشعار الأدمن {aid}: {exc}")
 
-    def notify_admins_new_order(self, o: sqlite3.Row) -> None:
-        item = ITEM_LABELS.get(o["item_type"], "📦 منتج")
-        self.notify_admins(
-            f"🆕 طلب جديد — ⏳ العميل لسا ما دفع\n"
-            f"المنتج: {item} — المطلوب: {pay_text(o)}\n\n{self.order_text(o)}"
-        )
-
     def notify_admins_review(self, o: sqlite3.Row) -> None:
         oid = o["id"]
         kb = {
@@ -733,7 +726,6 @@ class Bot:
                 "بعد التحويل أرسل لي رقم العملية (TxID) هنا.",
             )
             self.states[uid] = {"step": "txid", "data": {"order_id": o["id"]}}
-            self.notify_admins_new_order(o)
 
         elif method == "ltc":
             if not self.cfg.ltc_address:
@@ -766,7 +758,6 @@ class Bot:
                 "بعد التحويل أرسل لي رقم العملية (TxID) هنا.",
             )
             self.states[uid] = {"step": "txid", "data": {"order_id": o["id"]}}
-            self.notify_admins_new_order(o)
 
         elif method == "stars":
             self.states.pop(uid, None)
@@ -776,7 +767,6 @@ class Bot:
                 self.tg.edit_message(
                     chat_id, mid, f"⭐ اخترت الدفع بالنجوم — الطلب {order_ref(o['id'])}"
                 )
-            self.notify_admins_new_order(o)
             try:
                 self.tg.send_invoice(
                     chat_id=chat_id,
@@ -1233,10 +1223,6 @@ class Bot:
                 )
             except Exception:
                 pass
-            self.notify_admins(
-                f"⌛ انتهت صلاحية الطلب {order_ref(o['id'])} — العميل ما دفع.\n"
-                f"المنتج: {ITEM_LABELS.get(o['item_type'], '📦 منتج')} — المطلوب: {pay_text(o)}"
-            )
 
     # ------------------------- الحلقة الرئيسية -------------------------
 

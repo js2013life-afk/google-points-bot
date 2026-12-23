@@ -82,7 +82,7 @@ telegram-bot/
 3. أضف متغيرات البيئة (Environment Variables):
    ```
    TG_TOKEN=توكن_البوت
-   ADMIN_IDS=7036881578
+   ADMIN_IDS=123456789
    WALLET_TRC20=عنوان_محفظتك
    WEBHOOK_URL=https://اسم-الخدمة.onrender.com
    WEBHOOK_SECRET=سر_عشوائي_طويل

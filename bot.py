@@ -46,15 +46,33 @@ USER_MENU = {
 }
 
 STATUS_LABELS = {
-    "awaiting_tx": "⏳ بانتظار تحويل USDT",
-    "pending_payment": "⏳ بانتظار الدفع بالنجوم",
+    "awaiting_tx": "⏳ بانتظار الدفع — لسا ما دفع",
+    "pending_payment": "⏳ بانتظار الدفع بالنجوم — لسا ما دفع",
     "pending_review": "🔍 قيد مراجعة التحويل",
-    "paid": "✅ تم الدفع — جاري تنفيذ الطلب",
+    "paid": "✅ دفع — جاري تنفيذ الطلب",
     "completed": "🎉 مكتمل",
     "rejected": "❌ مرفوض / مسترجع",
-    "expired": "⌛ منتهي الصلاحية",
+    "expired": "⌛ منتهي الصلاحية (ما دفع)",
     "cancelled": "🗑 ملغي",
 }
+
+ITEM_LABELS = {"book": "📚 كتاب", "game": "🎮 لعبة"}
+
+
+def method_label(method: str, network: str = "") -> str:
+    if method == "stars":
+        return "⭐ Telegram Stars"
+    if method == "ltc":
+        return "🪙 Litecoin (LTC)"
+    return f"💰 USDT ({network or 'TRC20'})"
+
+
+def pay_text(o: sqlite3.Row) -> str:
+    if o["method"] == "stars":
+        return f"{o['stars']} ⭐"
+    if o["method"] == "ltc":
+        return f"{o['pay_amount']:.6f} LTC"
+    return f"{o['pay_amount']:.4f} USDT"
 
 AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")
 
@@ -150,10 +168,11 @@ class Config:
         }
         self.wallet = env("WALLET_TRC20")
         self.network = env("USDT_NETWORK", "TRC20") or "TRC20"
-        self.commission_percent = float(env("COMMISSION_PERCENT", "20") or 0)
-        self.fixed_fee = float(env("FIXED_FEE_USD", "0") or 0)
-        self.min_usd = float(env("MIN_USD", "1") or 1)
-        self.max_usd = float(env("MAX_USD", "500") or 500)
+        self.ltc_address = env("LTC_ADDRESS")
+        self.ltc_fallback_rate = float(env("LTC_USD_RATE", "100") or 100)
+        # التسعير: سعر العنصر ثابت 0.05$ + رسوم الخدمة 0.50$ = 0.55$
+        self.item_price = float(env("ITEM_PRICE_USD", "0.05") or 0.05)
+        self.service_fee = float(env("SERVICE_FEE_USD", "0.50") or 0.50)
         self.stars_per_usd = float(env("STARS_PER_USD", "75") or 75)
         self.timeout_min = int(env("ORDER_TIMEOUT_MINUTES", "30") or 30)
         # وضع الاستضافة (webhook) — اختياري؛ إذا WEBHOOK_URL فاضي يستخدم polling
@@ -182,10 +201,13 @@ def init_db() -> None:
                 user_id INTEGER NOT NULL,
                 username TEXT DEFAULT '',
                 full_name TEXT DEFAULT '',
-                method TEXT NOT NULL,              -- 'crypto' | 'stars'
-                usd_amount REAL NOT NULL,          -- قيمة الشراء في Google Play
-                total_usd REAL NOT NULL,           -- السعر النهائي بعد الهامش
-                pay_amount REAL NOT NULL DEFAULT 0,-- مبلغ USDT المطلوب (مبالغ فريدة)
+                method TEXT NOT NULL,              -- 'usdt' | 'ltc' | 'stars'
+                usd_amount REAL NOT NULL,          -- سعر العنصر (0.05$)
+                total_usd REAL NOT NULL,           -- الإجمالي (0.55$) قبل كسور التمييز
+                fee_usd REAL NOT NULL DEFAULT 0.5, -- رسوم الخدمة (0.50$)
+                item_type TEXT NOT NULL DEFAULT 'book', -- 'book' | 'game'
+                pay_amount REAL NOT NULL DEFAULT 0,-- مبلغ العملة المطلوب (USDT أو LTC)
+                ltc_rate REAL NOT NULL DEFAULT 0,  -- سعر LTC بالدولار وقت الطلب
                 stars INTEGER NOT NULL DEFAULT 0,  -- عدد النجوم
                 network TEXT DEFAULT '',
                 wallet TEXT DEFAULT '',
@@ -200,21 +222,59 @@ def init_db() -> None:
             )
             """
         )
+        # ترحيل قواعد البيانات القديمة: إضافة الأعمدة الجديدة إذا ناقصة
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        for name, ddl in (
+            ("item_type", "TEXT NOT NULL DEFAULT 'book'"),
+            ("fee_usd", "REAL NOT NULL DEFAULT 0.5"),
+            ("ltc_rate", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if name not in existing:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {ddl}")
+
+
+def get_ltc_usd_rate(cfg: Config) -> float:
+    """سعر LTC بالدولار من Coinbase، مع قيمة احتياطية من الإعدادات."""
+    try:
+        req = urllib.request.Request(
+            "https://api.coinbase.com/v2/prices/LTC-USD/spot",
+            headers={"User-Agent": "telegram-bot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        rate = float(data["data"]["amount"])
+        if rate > 0:
+            return rate
+    except Exception as exc:
+        print(f"⚠️ تعذر جلب سعر LTC: {exc} — نستخدم السعر الاحتياطي")
+    return cfg.ltc_fallback_rate
 
 
 def create_order(
-    user: dict, usd: float, link: str, method: str, status: str, cfg: Config
+    user: dict,
+    link: str,
+    item_type: str,
+    method: str,
+    status: str,
+    cfg: Config,
+    *,
+    wallet: str = "",
+    network: str = "",
+    ltc_rate: float = 0.0,
 ) -> sqlite3.Row:
-    base = round(usd * (1 + cfg.commission_percent / 100) + cfg.fixed_fee, 2)
-    stars = math.ceil(base * cfg.stars_per_usd) if method == "stars" else 0
+    item_price = round(cfg.item_price, 2)
+    fee = round(cfg.service_fee, 2)
+    total = round(item_price + fee, 2)
+    stars = math.ceil(total * cfg.stars_per_usd) if method == "stars" else 0
     ts = now_ts()
     with db() as conn:
         cur = conn.execute(
             """
             INSERT INTO orders
                 (user_id, username, full_name, method, usd_amount, total_usd,
-                 network, wallet, link, status, created_at, updated_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 fee_usd, item_type, network, wallet, link, status,
+                 created_at, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user.get("id", 0),
@@ -225,10 +285,12 @@ def create_order(
                     if x
                 ),
                 method,
-                usd,
-                base,
-                cfg.network if method == "crypto" else "",
-                cfg.wallet if method == "crypto" else "",
+                item_price,
+                total,
+                fee,
+                item_type,
+                network,
+                wallet,
                 link,
                 status,
                 ts,
@@ -237,14 +299,20 @@ def create_order(
             ),
         )
         oid = cur.lastrowid
-        if method == "crypto":
-            # كسور فريدة لكل طلب (0.01 .. 0.97) لتمييز التحويلات
-            cents = ((oid * 37) % 97 + 1) / 100
-            pay_amount = round(base + cents, 2)
+        if method in ("usdt", "ltc"):
+            # كسور فريدة صغيرة (0.0001 .. 0.0099) لتمييز كل طلب
+            extra = ((oid % 99) + 1) / 10000
+            total_with_extra = round(total + extra, 4)
+            if method == "usdt":
+                pay_amount = total_with_extra
+            else:
+                rate = ltc_rate if ltc_rate > 0 else cfg.ltc_fallback_rate
+                pay_amount = round(total_with_extra / rate, 8)
             conn.execute(
-                "UPDATE orders SET pay_amount = ? WHERE id = ?", (pay_amount, oid)
+                "UPDATE orders SET pay_amount = ?, ltc_rate = ? WHERE id = ?",
+                (pay_amount, ltc_rate, oid),
             )
-        else:
+        elif method == "stars":
             conn.execute("UPDATE orders SET stars = ? WHERE id = ?", (stars, oid))
     return get_order(oid)
 
@@ -383,21 +451,22 @@ class Bot:
     # ------------------------- تنسيقات -------------------------
 
     def order_text(self, o: sqlite3.Row) -> str:
-        method = (
-            "⭐ Telegram Stars"
-            if o["method"] == "stars"
-            else f"💰 USDT ({o['network']})"
-        )
-        pay = f"{o['stars']} ⭐" if o["method"] == "stars" else f"{o['pay_amount']:.2f} USDT"
         uname = f"@{o['username']}" if o["username"] else "بدون يوزرنيم"
+        keys = o.keys()
+        item = ITEM_LABELS.get(o["item_type"], "📦 منتج") if "item_type" in keys else "📦 منتج"
+        fee = o["fee_usd"] if "fee_usd" in keys else 0.5
         lines = [
             f"🧾 الطلب: {order_ref(o['id'])}",
             f"👤 العميل: {o['full_name'] or 'بدون اسم'} ({uname}) — ID: {o['user_id']}",
-            f"💵 قيمة الشراء: ${o['usd_amount']:.2f}",
-            f"💳 طريقة الدفع: {method}",
-            f"💰 المطلوب: {pay}",
-            f"🔗 رابط الطلب: {o['link']}",
+            f"📦 المنتج: {item}",
+            f"💵 سعر المنتج: ${o['usd_amount']:.2f}",
+            f"🧾 رسوم الخدمة: ${fee:.2f}",
+            f"💳 طريقة الدفع: {method_label(o['method'], o['network'])}",
+            f"💰 المطلوب: {pay_text(o)}",
         ]
+        if "ltc_rate" in keys and o["ltc_rate"] > 0:
+            lines.append(f"💱 سعر LTC وقت الطلب: ${o['ltc_rate']:.2f}")
+        lines.append(f"🔗 رابط التطبيق/الكتاب: {o['link']}")
         if o["txid"]:
             lines.append(f"🧾 TxID: {o['txid']}")
         if o["reject_reason"]:
@@ -407,10 +476,8 @@ class Bot:
         return "\n".join(lines)
 
     def compact_order_line(self, o: sqlite3.Row) -> str:
-        pay = f"{o['stars']} ⭐" if o["method"] == "stars" else f"{o['pay_amount']:.2f} USDT"
         return (
-            f"{order_ref(o['id'])} — ${o['usd_amount']:.2f} — {pay}\n"
-            f"   {STATUS_LABELS.get(o['status'], o['status'])}"
+            f"{order_ref(o['id'])} — {pay_text(o)} — {STATUS_LABELS.get(o['status'], o['status'])}"
         )
 
     # ------------------------- إشعارات -------------------------
@@ -425,6 +492,13 @@ class Bot:
             except Exception as exc:
                 print(f"⚠️ فشل إشعار الأدمن {aid}: {exc}")
 
+    def notify_admins_new_order(self, o: sqlite3.Row) -> None:
+        item = ITEM_LABELS.get(o["item_type"], "📦 منتج")
+        self.notify_admins(
+            f"🆕 طلب جديد — ⏳ العميل لسا ما دفع\n"
+            f"المنتج: {item} — المطلوب: {pay_text(o)}\n\n{self.order_text(o)}"
+        )
+
     def notify_admins_review(self, o: sqlite3.Row) -> None:
         oid = o["id"]
         kb = {
@@ -436,7 +510,8 @@ class Bot:
             ]
         }
         self.notify_admins(
-            f"🆕 طلب بانتظار مراجعة التحويل\n\n{self.order_text(o)}", kb
+            f"🧾 العميل أرسل إثبات تحويل (TxID) — 🔍 بانتظار تأكيدك\n\n{self.order_text(o)}",
+            kb,
         )
 
     def notify_admins_paid(self, o: sqlite3.Row, via: str) -> None:
@@ -458,42 +533,79 @@ class Bot:
             ]
         }
         self.notify_admins(
-            f"💳 طلب مدفوع ({via}) — جاهز للتنفيذ\n\n{self.order_text(o)}", kb
+            f"✅ العميل دفع ({via}) — جاهز للتنفيذ في Google Play\n\n{self.order_text(o)}",
+            kb,
         )
 
     # ------------------------- بدء طلب جديد -------------------------
 
+    def total_usd(self) -> float:
+        return round(self.cfg.item_price + self.cfg.service_fee, 2)
+
     def start_new_order(self, chat_id: int, uid: int) -> None:
-        self.states[uid] = {"step": "amount", "data": {}}
+        self.states[uid] = {"step": "item_type", "data": {}}
+        kb = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": f"📚 كتاب — ${self.cfg.item_price:.2f}",
+                        "callback_data": "item:book",
+                    },
+                    {
+                        "text": f"🎮 لعبة — ${self.cfg.item_price:.2f}",
+                        "callback_data": "item:game",
+                    },
+                ]
+            ]
+        }
         self.tg.send_message(
             chat_id,
             "🛒 طلب جديد\n\n"
-            f"أرسل قيمة الشراء في Google Play بالدولار الأمريكي (مثال: 10)\n"
-            f"الحد الأدنى ${self.cfg.min_usd:.0f} — الحد الأعلى ${self.cfg.max_usd:.0f}\n\n"
+            f"اختر نوع المنتج (سعر المنتج ثابت ${self.cfg.item_price:.2f}):\n"
+            f"📚 كتاب أو 🎮 لعبة — ${self.cfg.item_price:.2f}\n"
+            f"🧾 رسوم الخدمة — ${self.cfg.service_fee:.2f}\n"
+            f"💰 الإجمالي — ${self.total_usd():.2f}\n\n"
             "أرسل /cancel للإلغاء.",
+            reply_markup=kb,
         )
 
     def ask_link(self, chat_id: int) -> None:
         self.tg.send_message(
             chat_id,
-            "🔗 الحين أرسل لك **رابط طلب الدفع** للطلب:\n\n"
+            "🔗 الحين أرسل رابط طلب الدفع للطلب:\n\n"
             "كيف تجيبه من Google Play:\n"
-            "1) افتح Google Play واختر المنتج/العملية.\n"
+            "1) افتح Google Play واختر الكتاب/اللعبة.\n"
             "2) اختر طريقة الدفع ثم «اطلب من شخص آخر أن يدفع» (Ask someone else to pay).\n"
             "3) انسخ الرابط وأرسله هنا.\n\n"
-            "أرسل /cancel للإلغاء.".replace("**", ""),
+            f"⚠️ تذكير: سعر المنتج ${self.cfg.item_price:.2f} + رسوم الخدمة ${self.cfg.service_fee:.2f} = ${self.total_usd():.2f}\n\n"
+            "أرسل /cancel للإلغاء.",
         )
 
-    def ask_method(self, chat_id: int) -> None:
+    def ask_method(self, chat_id: int, data: dict) -> None:
+        item = ITEM_LABELS.get(data.get("item_type", "book"), "📦 منتج")
+        total = self.total_usd()
+        stars = math.ceil(total * self.cfg.stars_per_usd)
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": "💰 USDT (TRC20)", "callback_data": "method:crypto"},
-                    {"text": "⭐ Telegram Stars", "callback_data": "method:stars"},
-                ]
+                    {"text": "💰 USDT (TRC20)", "callback_data": "method:usdt"},
+                    {"text": "🪙 Litecoin (LTC)", "callback_data": "method:ltc"},
+                ],
+                [
+                    {"text": f"⭐ Telegram Stars ({stars} ⭐)", "callback_data": "method:stars"},
+                ],
             ]
         }
-        self.tg.send_message(chat_id, "💳 اختر طريقة الدفع:", reply_markup=kb)
+        self.tg.send_message(
+            chat_id,
+            "📋 ملخص الطلب:\n"
+            f"📦 المنتج: {item}\n"
+            f"💵 سعر المنتج: ${self.cfg.item_price:.2f}\n"
+            f"🧾 رسوم الخدمة: ${self.cfg.service_fee:.2f}\n"
+            f"💰 الإجمالي: ${total:.2f}\n\n"
+            "💳 اختر طريقة الدفع:",
+            reply_markup=kb,
+        )
 
     # ------------------------- معالجة نصوص الحالات -------------------------
 
@@ -504,17 +616,10 @@ class Bot:
         step = state["step"]
         data = state["data"]
 
-        if step == "amount":
-            value = parse_amount(text)
-            if value is None or value < self.cfg.min_usd or value > self.cfg.max_usd:
-                self.tg.send_message(
-                    chat_id,
-                    f"⚠️ أدخل مبلغاً صحيحاً بين ${self.cfg.min_usd:.0f} و ${self.cfg.max_usd:.0f}.",
-                )
-                return
-            data["usd"] = value
-            state["step"] = "link"
-            self.ask_link(chat_id)
+        if step == "item_type":
+            self.tg.send_message(
+                chat_id, "👆 اختر نوع المنتج من الأزرار فوق (📚 كتاب أو 🎮 لعبة)، أو أرسل /cancel."
+            )
 
         elif step == "link":
             if not is_valid_payment_link(text):
@@ -526,7 +631,7 @@ class Bot:
                 return
             data["link"] = text
             state["step"] = "method"
-            self.ask_method(chat_id)
+            self.ask_method(chat_id, data)
 
         elif step == "txid":
             if not is_valid_txid(text):
@@ -555,63 +660,130 @@ class Bot:
                 chat_id, "👆 اختر طريقة الدفع من الأزرار فوق، أو أرسل /cancel للإلغاء."
             )
 
+    # ------------------------- اختيار نوع المنتج -------------------------
+
+    def on_item_choice(
+        self, uid: int, chat_id: int, item_type: str, cb_id: str, mid: int | None
+    ) -> None:
+        state = self.states.get(uid)
+        if not state or state["step"] != "item_type":
+            self.tg.answer_callback(
+                cb_id, "انتهت صلاحية هذه الخطوة. اضغط 🛒 طلب جديد.", alert=True
+            )
+            return
+        if item_type not in ITEM_LABELS:
+            self.tg.answer_callback(cb_id, "نوع غير معروف", alert=True)
+            return
+        state["data"]["item_type"] = item_type
+        state["step"] = "link"
+        self.tg.answer_callback(cb_id, f"{ITEM_LABELS[item_type]} — ${self.cfg.item_price:.2f}")
+        if mid and chat_id:
+            self.tg.edit_message(
+                chat_id,
+                mid,
+                f"✅ اخترت: {ITEM_LABELS[item_type]}\n"
+                f"💵 سعر المنتج: ${self.cfg.item_price:.2f}\n"
+                f"🧾 رسوم الخدمة: ${self.cfg.service_fee:.2f}\n"
+                f"💰 الإجمالي: ${self.total_usd():.2f}",
+            )
+        self.ask_link(chat_id)
+
     # ------------------------- اختيار طريقة الدفع -------------------------
 
     def on_method_choice(self, uid: int, chat_id: int, method: str,
                          cb_id: str, mid: int | None) -> None:
         state = self.states.get(uid)
         if not state or state["step"] != "method":
-            self.tg.answer_callback(cb_id, "انتهت صلاحية هذه الخطوة.", alert=True)
+            self.tg.answer_callback(
+                cb_id, "انتهت صلاحية هذه الخطوة. اضغط 🛒 طلب جديد.", alert=True
+            )
             return
-        user = state["data"].get("user") or {}
-        if user.get("id") != uid:
-            pass
 
         data = state["data"]
-        usd = data["usd"]
         link = data["link"]
+        item_type = data.get("item_type", "book")
         user_obj = {"id": uid, **data.get("user", {})}
 
-        if method == "crypto":
+        if method == "usdt":
             if not self.cfg.wallet:
                 self.tg.answer_callback(
-                    cb_id, "الدفع بالكريبتو غير متاح حالياً، اختر النجوم.", alert=True
+                    cb_id, "الدفع بـ USDT غير متاح حالياً، اختر طريقة أخرى.", alert=True
                 )
                 return
             self.states.pop(uid, None)
-            o = create_order(user_obj, usd, link, "crypto", "awaiting_tx", self.cfg)
+            o = create_order(
+                user_obj, link, item_type, "usdt", "awaiting_tx", self.cfg,
+                wallet=self.cfg.wallet, network=self.cfg.network,
+            )
             self.tg.answer_callback(cb_id, "تم إنشاء الطلب")
             if mid and chat_id:
                 self.tg.edit_message(
-                    chat_id, mid, "💳 اخترت الدفع بـ USDT — تم إنشاء الطلب."
+                    chat_id, mid, f"💰 اخترت USDT — الطلب {order_ref(o['id'])}"
                 )
             self.tg.send_message(
                 chat_id,
                 f"🧾 تم إنشاء الطلب {order_ref(o['id'])}\n\n"
-                f"💵 قيمة الشراء: ${o['usd_amount']:.2f}\n"
-                f"💰 المبلغ المطلوب بالضبط: {o['pay_amount']:.2f} USDT\n"
+                f"💵 سعر المنتج: ${o['usd_amount']:.2f}\n"
+                f"🧾 رسوم الخدمة: ${o['fee_usd']:.2f}\n"
+                f"💰 المبلغ المطلوب بالضبط: {o['pay_amount']:.4f} USDT\n"
                 f"🌐 الشبكة: {o['network']}\n"
                 f"📬 العنوان:\n{o['wallet']}\n\n"
-                f"⚠️ أرسل المبلغ بالضبط ({o['pay_amount']:.2f} USDT) لأن الكسور تميّز طلبك.\n"
+                f"⚠️ أرسل المبلغ بالضبط ({o['pay_amount']:.4f} USDT) لأن الكسور تميّز طلبك.\n"
                 f"⏳ صلاحية الطلب: {self.cfg.timeout_min} دقيقة.\n\n"
-                "بعد التحويل أرسل لي **رقم العملية (TxID)** هنا.".replace("**", ""),
+                "بعد التحويل أرسل لي رقم العملية (TxID) هنا.",
             )
             self.states[uid] = {"step": "txid", "data": {"order_id": o["id"]}}
+            self.notify_admins_new_order(o)
+
+        elif method == "ltc":
+            if not self.cfg.ltc_address:
+                self.tg.answer_callback(
+                    cb_id, "الدفع بـ LTC غير متاح حالياً، اختر طريقة أخرى.", alert=True
+                )
+                return
+            self.states.pop(uid, None)
+            rate = get_ltc_usd_rate(self.cfg)
+            o = create_order(
+                user_obj, link, item_type, "ltc", "awaiting_tx", self.cfg,
+                wallet=self.cfg.ltc_address, network="LTC", ltc_rate=rate,
+            )
+            self.tg.answer_callback(cb_id, "تم إنشاء الطلب")
+            if mid and chat_id:
+                self.tg.edit_message(
+                    chat_id, mid, f"🪙 اخترت LTC — الطلب {order_ref(o['id'])}"
+                )
+            self.tg.send_message(
+                chat_id,
+                f"🧾 تم إنشاء الطلب {order_ref(o['id'])}\n\n"
+                f"💵 سعر المنتج: ${o['usd_amount']:.2f}\n"
+                f"🧾 رسوم الخدمة: ${o['fee_usd']:.2f}\n"
+                f"💰 المبلغ المطلوب بالضبط: {o['pay_amount']:.6f} LTC\n"
+                f"💱 سعر LTC وقت الطلب: ${rate:.2f}\n"
+                f"🌐 الشبكة: Litecoin (LTC)\n"
+                f"📬 العنوان:\n{o['wallet']}\n\n"
+                f"⚠️ أرسل المبلغ بالضبط ({o['pay_amount']:.6f} LTC) لأن الكسور تميّز طلبك.\n"
+                f"⏳ صلاحية الطلب: {self.cfg.timeout_min} دقيقة.\n\n"
+                "بعد التحويل أرسل لي رقم العملية (TxID) هنا.",
+            )
+            self.states[uid] = {"step": "txid", "data": {"order_id": o["id"]}}
+            self.notify_admins_new_order(o)
 
         elif method == "stars":
             self.states.pop(uid, None)
-            o = create_order(user_obj, usd, link, "stars", "pending_payment", self.cfg)
+            o = create_order(user_obj, link, item_type, "stars", "pending_payment", self.cfg)
             self.tg.answer_callback(cb_id, "جاري إنشاء الفاتورة...")
             if mid and chat_id:
                 self.tg.edit_message(
                     chat_id, mid, f"⭐ اخترت الدفع بالنجوم — الطلب {order_ref(o['id'])}"
                 )
+            self.notify_admins_new_order(o)
             try:
                 self.tg.send_invoice(
                     chat_id=chat_id,
                     title=f"تفعيل عملية Google Play — {order_ref(o['id'])}",
                     description=(
-                        f"سداد قيمة شراء من Google Play بقيمة ${o['usd_amount']:.2f}.\n"
+                        f"{ITEM_LABELS.get(item_type, 'منتج')} — سعر المنتج ${o['usd_amount']:.2f} + "
+                        f"رسوم الخدمة ${o['fee_usd']:.2f} = ${o['total_usd']:.2f}.\n"
                         f"الطلب {order_ref(o['id'])} — {self.cfg.timeout_min} دقيقة صلاحية."
                     ),
                     payload=f"order:{o['id']}",
@@ -631,6 +803,9 @@ class Bot:
             chat_id,
             f"هلا {name}! 👋\n"
             "أنا وسيط دفع لمتجر Google Play: تدفع لي، وأنا أسدد قيمة شراءك.\n\n"
+            f"📚 كتاب أو 🎮 لعبة — سعر المنتج ${self.cfg.item_price:.2f} فقط\n"
+            f"🧾 رسوم الخدمة ${self.cfg.service_fee:.2f} — الإجمالي ${self.total_usd():.2f}\n"
+            "💳 الدفع: USDT (TRC20) أو LTC أو Telegram Stars\n\n"
             "اضغط «🛒 طلب جديد» للبدء.",
             reply_markup=USER_MENU,
         )
@@ -639,10 +814,11 @@ class Bot:
         self.tg.send_message(
             chat_id,
             "ℹ️ كيف يعمل البوت:\n\n"
-            "1) اضغط 🛒 طلب جديد وأرسل قيمة الشراء بالدولار.\n"
-            "2) أرسل رابط طلب الدفع من Google Play (Ask someone else to pay).\n"
-            "3) اختر الدفع بـ USDT أو Telegram Stars.\n"
-            "4) بعد ما نتأكد من الدفع، ننفذ العملية ونبلغك.\n\n"
+            "1) اضغط 🛒 طلب جديد واختر 📚 كتاب أو 🎮 لعبة.\n"
+            f"2) سعر المنتج ثابت ${self.cfg.item_price:.2f} + رسوم الخدمة ${self.cfg.service_fee:.2f} = ${self.total_usd():.2f}.\n"
+            "3) أرسل رابط طلب الدفع من Google Play (Ask someone else to pay).\n"
+            "4) اختر الدفع بـ USDT (TRC20) أو LTC أو Telegram Stars.\n"
+            "5) بعد ما نتأكد من الدفع، ننفذ العملية ونبلغك.\n\n"
             "أوامر: /orders طلباتي — /id آيديك — /cancel إلغاء العملية الحالية.\n"
             "ملاحظة: نحن وسيط مستقل وغير تابعين لشركة Google.",
         )
@@ -698,13 +874,15 @@ class Bot:
     def cmd_pending(self, chat_id: int) -> None:
         with db() as conn:
             rows = conn.execute(
-                "SELECT * FROM orders WHERE status IN ('pending_review','paid') ORDER BY id DESC LIMIT 15"
+                "SELECT * FROM orders WHERE status IN "
+                "('awaiting_tx','pending_payment','pending_review','paid') "
+                "ORDER BY id DESC LIMIT 15"
             ).fetchall()
         if not rows:
-            self.tg.send_message(chat_id, "✅ ما فيه طلبات معلّقة.")
+            self.tg.send_message(chat_id, "✅ ما فيه طلبات نشطة حالياً.")
             return
         self.tg.send_message(
-            chat_id, "\n\n".join(self.order_text(r) for r in rows)
+            chat_id, "📋 الطلبات النشطة:\n\n" + "\n\n".join(self.order_text(r) for r in rows)
         )
 
     def cmd_order(self, chat_id: int, args: list[str]) -> None:
@@ -848,7 +1026,7 @@ class Bot:
         )
         if order["method"] == "stars" and refunded:
             msg += "↩️ تم استرجاع النجوم إلى حسابك تلقائياً."
-        elif order["method"] == "crypto" and order["status"] in ("pending_review", "paid"):
+        elif order["method"] in ("crypto", "usdt", "ltc") and order["status"] in ("pending_review", "paid"):
             msg += "إذا كان المبلغ قد خُصم منك نتواصل معك للاسترجاع."
         try:
             self.tg.send_message(fresh["user_id"], msg)
@@ -872,6 +1050,10 @@ class Bot:
         mid = msg.get("message_id")
         from_user = cq.get("from", {})
         by = "@" + from_user["username"] if from_user.get("username") else from_user.get("first_name", "أدمن")
+
+        if data.startswith("item:"):
+            self.on_item_choice(uid, chat_id, data.split(":", 1)[1], cb_id, mid)
+            return
 
         if data.startswith("method:"):
             self.on_method_choice(uid, chat_id, data.split(":", 1)[1], cb_id, mid)
@@ -1051,6 +1233,10 @@ class Bot:
                 )
             except Exception:
                 pass
+            self.notify_admins(
+                f"⌛ انتهت صلاحية الطلب {order_ref(o['id'])} — العميل ما دفع.\n"
+                f"المنتج: {ITEM_LABELS.get(o['item_type'], '📦 منتج')} — المطلوب: {pay_text(o)}"
+            )
 
     # ------------------------- الحلقة الرئيسية -------------------------
 
@@ -1060,7 +1246,9 @@ class Bot:
         if not self.cfg.admin_ids:
             print("⚠️ تحذير: ADMIN_IDS فاضي — ما راح توصلك إشعارات الطلبات!")
         if not self.cfg.wallet:
-            print("ℹ️ ملاحظة: WALLET_TRC20 غير مضبوط — الدفع بالكريبتو معطّل حالياً.")
+            print("ℹ️ ملاحظة: WALLET_TRC20 غير مضبوط — الدفع بـ USDT معطّل حالياً.")
+        if not self.cfg.ltc_address:
+            print("ℹ️ ملاحظة: LTC_ADDRESS غير مضبوط — الدفع بـ LTC معطّل حالياً.")
 
     def run(self) -> None:
         if self.cfg.webhook_url:
